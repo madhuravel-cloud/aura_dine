@@ -1,62 +1,128 @@
-import React, { useState } from "react";
-import { Alert, Pressable, StyleSheet, Text } from "react-native";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Animated,
+  Easing,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import * as SecureStore from "expo-secure-store";
 import LoginScreen from "./screens/LoginScreen";
+import HomeScreen from "./screens/HomeScreen";
+import { API_BASE_URL } from "./constants/config";
+
+// Set to false once we start the FastAPI backend so real Swiggy login kicks in
+const PREVIEW_HOME_UI = true;
 
 export default function App(): React.JSX.Element {
-  const [activeUser, setActiveUser] = useState<string | null>(null);
+  const [checking, setChecking] = useState<boolean>(!PREVIEW_HOME_UI);
+  const [activeUser, setActiveUser] = useState<string | null>(
+    PREVIEW_HOME_UI ? "madhuravel" : null
+  );
 
-  if (!activeUser) {
-    return (
-      <SafeAreaProvider>
-        <LoginScreen
-          onLoginSuccess={(userId: string): void => {
-            setActiveUser(userId);
-            Alert.alert("Logged In", `Connected as ${userId}`);
-          }}
-        />
-      </SafeAreaProvider>
-    );
-  }
+  const fadeAnim = useRef<Animated.Value>(new Animated.Value(1)).current;
+
+  const runFadeIn = (): void => {
+    fadeAnim.setValue(0);
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 320,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  };
+
+  useEffect((): void => {
+    if (PREVIEW_HOME_UI) return;
+
+    const checkSavedSession = async (): Promise<void> => {
+      try {
+        const savedUser = await SecureStore.getItemAsync("aura_dine_user_id");
+        if (savedUser) {
+          const res = await fetch(
+            `${API_BASE_URL}/auth/status?user_id=${encodeURIComponent(savedUser)}`
+          );
+          if (res.ok) {
+            const data = await res.json();
+            if (data.authenticated) {
+              setActiveUser(savedUser);
+            }
+          }
+        }
+      } catch {
+        // Backend offline or first launch — fall back to LoginScreen
+      } finally {
+        setChecking(false);
+        runFadeIn();
+      }
+    };
+
+    void checkSavedSession();
+  }, []);
+
+  const handleLoginSuccess = (userId: string): void => {
+    setActiveUser(userId);
+    runFadeIn();
+  };
+
+  const handleSwitchAccount = (): void => {
+    const clearAndSwitch = async (): Promise<void> => {
+      try {
+        await SecureStore.deleteItemAsync("aura_dine_user_id");
+      } catch {
+        // Ignore storage errors in preview mode
+      }
+      setActiveUser(null);
+      runFadeIn();
+    };
+
+    void clearAndSwitch();
+  };
 
   return (
     <SafeAreaProvider>
-      <SafeAreaView style={styles.center}>
-        <Text style={styles.title}>Connected as {activeUser}</Text>
-        <Pressable
-          style={styles.btn}
-          onPress={(): void => setActiveUser(null)}
-        >
-          <Text style={styles.btnText}>Back to Login</Text>
-        </Pressable>
-      </SafeAreaView>
+      {checking ? (
+        <SafeAreaView style={styles.loadingScreen}>
+          <View style={styles.loadingBox}>
+            <ActivityIndicator size="large" color="#A21CAF" />
+            <Text style={styles.loadingText}>Starting Aura Dine...</Text>
+          </View>
+        </SafeAreaView>
+      ) : (
+        <Animated.View style={[styles.flex, { opacity: fadeAnim }]}>
+          {activeUser ? (
+            <HomeScreen
+              userId={activeUser}
+              onSwitchAccount={handleSwitchAccount}
+            />
+          ) : (
+            <LoginScreen onLoginSuccess={handleLoginSuccess} />
+          )}
+        </Animated.View>
+      )}
     </SafeAreaProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  center: {
+  flex: {
     flex: 1,
-    backgroundColor: "#FFF7F0",
+  },
+  loadingScreen: {
+    flex: 1,
+    backgroundColor: "#FDFCFE",
     justifyContent: "center",
     alignItems: "center",
-    padding: 24,
   },
-  title: {
-    fontSize: 26,
-    fontWeight: "800",
-    color: "#1B1B1B",
-    marginBottom: 20,
+  loadingBox: {
+    alignItems: "center",
+    gap: 12,
   },
-  btn: {
-    backgroundColor: "#FC8019",
-    paddingHorizontal: 22,
-    paddingVertical: 14,
-    borderRadius: 14,
-  },
-  btnText: {
-    color: "#FFFFFF",
-    fontSize: 18,
-    fontWeight: "700",
+  loadingText: {
+    fontSize: 16,
+    fontWeight: "600",
+    color: "#64748B",
   },
 });
