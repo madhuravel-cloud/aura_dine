@@ -1,3 +1,4 @@
+from difflib import SequenceMatcher
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -5,6 +6,8 @@ from keyword_extractor import ExtractedIntent, extract_intent, format_voice_repl
 from swiggy_mcp import SwiggyFoodMCP, SwiggyMCPError
 
 MAX_COD_AMOUNT = 1000.0
+GENERIC_RESTAURANT_WORDS = {"hotel", "hotels", "restaurant", "restaurants"}
+GREETING_WORDS = {"hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye"}
 
 # Per-user isolated state (e.g., "madhuravel", "friend")
 USER_SESSIONS: Dict[str, Dict[str, Any]] = {}
@@ -41,8 +44,19 @@ def reset_user_session(user_id: str) -> None:
 
 
 # ----------------------------------------------------------------------
-# Defensive Swiggy MCP Payload Parsers
+# Defensive Swiggy MCP Payload Parsers & Name Matcher
 # ----------------------------------------------------------------------
+
+def _unwrap(data: Any) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        merged = dict(data)
+        merged.update(inner)
+        return merged
+    return data
+
 
 def _to_float(val: Any, default: float = 0.0) -> float:
     if val is None:
@@ -57,20 +71,56 @@ def _to_int(val: Any, default: int = 0) -> int:
     return int(round(_to_float(val, float(default))))
 
 
+def _normalize_name(text: str, strip_generic: bool = False) -> str:
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    if strip_generic:
+        filtered = [t for t in tokens if t not in GENERIC_RESTAURANT_WORDS]
+        if filtered:
+            tokens = filtered
+    return " ".join(tokens)
+
+
+def _name_match_score(query: str, candidate_name: str) -> float:
+    """Return 0.0-1.0 similarity between a requested hotel name and a Swiggy restaurant."""
+    q_full = _normalize_name(query, strip_generic=False)
+    c_full = _normalize_name(candidate_name, strip_generic=False)
+    q_core = _normalize_name(query, strip_generic=True)
+    c_core = _normalize_name(candidate_name, strip_generic=True)
+
+    if not q_core or not c_core:
+        return 0.0
+    if q_full == c_full or q_core == c_core:
+        return 1.0
+    if q_core in c_core or c_core in q_core:
+        return 0.92
+
+    q_tokens = set(q_core.split())
+    c_tokens = set(c_core.split())
+    overlap = len(q_tokens & c_tokens) / max(len(q_tokens), 1)
+    fuzzy = SequenceMatcher(None, q_core, c_core).ratio()
+    return round(max(fuzzy, 0.7 * overlap + 0.3 * fuzzy), 3)
+
+
 def _extract_address(data: Dict[str, Any]) -> Tuple[Optional[str], str]:
-    candidates = (
-        data.get("addresses")
-        or data.get("items")
-        or (data.get("data", {}).get("addresses") if isinstance(data.get("data"), dict) else None)
-        or []
-    )
+    body = _unwrap(data)
+    candidates = body.get("addresses") or body.get("items") or []
     if not isinstance(candidates, list) or not candidates:
         return None, ""
 
-    chosen = next(
-        (a for a in candidates if isinstance(a, dict) and a.get("isDefault")),
-        candidates[0],
-    )
+    resolution = body.get("resolution") if isinstance(body.get("resolution"), dict) else {}
+    default_id = str(resolution.get("defaultAddressId") or "")
+
+    chosen = None
+    if default_id:
+        chosen = next(
+            (a for a in candidates if isinstance(a, dict) and str(a.get("id") or "") == default_id),
+            None,
+        )
+    if not chosen:
+        chosen = next(
+            (a for a in candidates if isinstance(a, dict) and a.get("isDefault")),
+            candidates[0],
+        )
     if not isinstance(chosen, dict):
         return None, ""
 
@@ -79,19 +129,19 @@ def _extract_address(data: Dict[str, Any]) -> Tuple[Optional[str], str]:
         chosen.get("addressLine")
         or chosen.get("address")
         or chosen.get("formattedAddress")
+        or chosen.get("addressCategory")
         or chosen.get("annotation")
         or "Saved Address"
     )
     return (addr_id or None), str(label)
 
 
-def _extract_open_restaurants(
-    data: Dict[str, Any], sort_pref: str = "default"
-) -> List[Dict[str, Any]]:
+def _parse_restaurants(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    body = _unwrap(data)
     raw_list = (
-        data.get("restaurants")
-        or data.get("items")
-        or data.get("results")
+        body.get("restaurants")
+        or body.get("items")
+        or body.get("results")
         or []
     )
     if not isinstance(raw_list, list):
@@ -103,16 +153,17 @@ def _extract_open_restaurants(
             continue
         info = entry.get("info") if isinstance(entry.get("info"), dict) else entry
 
-        status = str(info.get("availabilityStatus") or "").upper()
-        if status and status != "OPEN":
-            continue
-        if info.get("isOpen") is False:
-            continue
-
         rest_id = str(info.get("id") or info.get("restaurantId") or "")
         name = str(info.get("name") or info.get("restaurantName") or "").strip()
         if not rest_id or not name:
             continue
+
+        status = str(info.get("availabilityStatus") or "").upper()
+        is_open = True
+        if status and status != "OPEN":
+            is_open = False
+        if info.get("isOpen") is False:
+            is_open = False
 
         sla = info.get("sla") if isinstance(info.get("sla"), dict) else {}
         delivery_mins = _to_int(
@@ -137,17 +188,59 @@ def _extract_open_restaurants(
                 "rating": round(rating, 1),
                 "delivery_mins": delivery_mins,
                 "rating_count": rating_count,
+                "is_open": is_open,
+                "availability_status": status or ("OPEN" if is_open else "CLOSED"),
             }
         )
 
-    if sort_pref == "top_rated":
-        parsed.sort(key=lambda r: (r["rating"], r["rating_count"]), reverse=True)
-    elif sort_pref == "fastest":
-        parsed.sort(key=lambda r: (r["delivery_mins"], -r["rating"]))
-    elif sort_pref == "famous":
-        parsed.sort(key=lambda r: (r["rating_count"], r["rating"]), reverse=True)
-
     return parsed
+
+
+def _rank_restaurants(
+    all_restaurants: List[Dict[str, Any]],
+    target_name: str = "",
+    sort_pref: str = "default",
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], bool]:
+    """
+    Returns (ordered_open_restaurants, closed_exact_match, found_name_match).
+    Always prioritizes the hotel name the user actually asked for.
+    """
+    open_list = [r for r in all_restaurants if r["is_open"]]
+    closed_list = [r for r in all_restaurants if not r["is_open"]]
+
+    if target_name.strip():
+        scored_open = [
+            (_name_match_score(target_name, r["name"]), idx, r)
+            for idx, r in enumerate(open_list)
+        ]
+        scored_closed = [
+            (_name_match_score(target_name, r["name"]), idx, r)
+            for idx, r in enumerate(closed_list)
+        ]
+
+        scored_open.sort(key=lambda t: (t[0], t[2]["rating"], -t[1]), reverse=True)
+        scored_closed.sort(key=lambda t: (t[0], -t[1]), reverse=True)
+
+        best_open_score = scored_open[0][0] if scored_open else 0.0
+        best_closed_score = scored_closed[0][0] if scored_closed else 0.0
+
+        # Requested hotel matched a closed restaurant much better than any open one
+        if best_closed_score >= 0.6 and best_closed_score > best_open_score + 0.15:
+            return [t[2] for t in scored_open], scored_closed[0][2], False
+
+        if best_open_score >= 0.55:
+            return [t[2] for t in scored_open], None, True
+
+        return [t[2] for t in scored_open], None, False
+
+    if sort_pref == "top_rated":
+        open_list.sort(key=lambda r: (r["rating"], r["rating_count"]), reverse=True)
+    elif sort_pref == "fastest":
+        open_list.sort(key=lambda r: (r["delivery_mins"], -r["rating"]))
+    elif sort_pref == "famous":
+        open_list.sort(key=lambda r: (r["rating_count"], r["rating"]), reverse=True)
+
+    return open_list, None, False
 
 
 def _walk_menu_items(node: Any, out: List[Dict[str, Any]]) -> None:
@@ -160,7 +253,12 @@ def _walk_menu_items(node: Any, out: List[Dict[str, Any]]) -> None:
     if not isinstance(node, dict):
         return
 
-    item_id = node.get("menuItemId") or node.get("itemId") or node.get("id")
+    item_id = (
+        node.get("menu_item_id")
+        or node.get("menuItemId")
+        or node.get("itemId")
+        or node.get("id")
+    )
     name = node.get("name") or node.get("itemName")
     has_price = any(
         k in node for k in ("price", "finalPrice", "defaultPrice", "formattedPrice")
@@ -176,7 +274,6 @@ def _walk_menu_items(node: Any, out: List[Dict[str, Any]]) -> None:
                 or node.get("formattedPrice")
             )
             price = _to_float(raw_price, default=0.0)
-            # Handle payloads that send prices in paise (e.g. 12000 -> ₹120)
             if price >= 5000 and price % 10 == 0:
                 price = round(price / 100.0, 2)
 
@@ -202,7 +299,7 @@ def _extract_matching_items(
     data: Dict[str, Any], keyword: str, veg_only: bool = False
 ) -> List[Dict[str, Any]]:
     collected: List[Dict[str, Any]] = []
-    _walk_menu_items(data, collected)
+    _walk_menu_items(_unwrap(data), collected)
 
     seen: set[str] = set()
     unique_items: List[Dict[str, Any]] = []
@@ -241,13 +338,17 @@ def _build_pending_order(
     local_total = sum(it["price"] * it["quantity"] for it in cart_items)
     live_total = local_total
 
-    if isinstance(swiggy_cart_data, dict):
-        for key in ("finalAmount", "payableAmount", "totalAmount", "cartTotal", "grandTotal"):
-            if key in swiggy_cart_data and swiggy_cart_data[key] is not None:
-                parsed_total = _to_float(swiggy_cart_data[key], default=0.0)
+    body = _unwrap(swiggy_cart_data) if isinstance(swiggy_cart_data, dict) else {}
+    pricing = body.get("pricing") if isinstance(body.get("pricing"), dict) else {}
+    for container in (pricing, body):
+        for key in ("finalAmount", "payableAmount", "totalAmount", "cartTotal", "grandTotal", "toPay"):
+            if key in container and container[key] is not None:
+                parsed_total = _to_float(container[key], default=0.0)
                 if parsed_total > 0:
                     live_total = parsed_total
                     break
+        if live_total != local_total:
+            break
 
     rest = session.get("selected_restaurant") or {}
     return {
@@ -270,12 +371,13 @@ def _extract_tracking_summary(
     data: Dict[str, Any], fallback_order: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     fb = fallback_order or {}
+    body = _unwrap(data)
 
-    order_obj: Dict[str, Any] = data
-    if isinstance(data.get("order"), dict):
-        order_obj = data["order"]
-    elif isinstance(data.get("orders"), list) and data["orders"]:
-        first = data["orders"][0]
+    order_obj: Dict[str, Any] = body
+    if isinstance(body.get("order"), dict):
+        order_obj = body["order"]
+    elif isinstance(body.get("orders"), list) and body["orders"]:
+        first = body["orders"][0]
         if isinstance(first, dict):
             order_obj = first
 
@@ -417,7 +519,7 @@ async def _sync_cart_with_swiggy(
     rest = session["selected_restaurant"]
 
     payload_items = [
-        {"menuItemId": it["id"], "quantity": int(it["quantity"])}
+        {"menu_item_id": it["id"], "quantity": int(it["quantity"])}
         for it in session["cart_items"]
     ]
 
@@ -457,7 +559,7 @@ def _get_context_hint(session: Dict[str, Any]) -> str:
         return f"Cart open at {session['selected_restaurant']['name']}. User can add more dishes or tap Confirm."
     if stage == "tracking" and session.get("active_order"):
         return f"Tracking active order from {session['active_order'].get('restaurant_name', '')}."
-    return "No active restaurant or cart yet."
+    return "No active restaurant or cart yet. Note: in Indian English, 'hotel' means restaurant."
 
 
 # ----------------------------------------------------------------------
@@ -482,10 +584,48 @@ async def handle_user_turn(
         audio_bytes=audio_bytes,
         audio_mime_type=audio_mime_type,
     )
+    print(f"[AURA DEBUG] input={text!r} | parsed={parsed.model_dump()}")
 
     if parsed.language:
         session["language"] = parsed.language
 
+    # Rescue Indian-English "hotel <name>" or bare typed hotel names if Gemini missed them
+    raw_input = (text or parsed.transcript or "").strip()
+    lower_raw = raw_input.lower()
+    mentions_hotel = bool(re.search(r"\b(hotel|restaurant)\b", lower_raw))
+
+    if (
+        parsed.intent == "small_talk"
+        and raw_input
+        and lower_raw not in GREETING_WORDS
+        and (mentions_hotel or len(raw_input.split()) <= 5)
+    ):
+        parsed.intent = "search_food"
+        if not parsed.restaurant_keyword and not parsed.food_keyword:
+            parsed.restaurant_keyword = raw_input
+
+    if mentions_hotel and not parsed.restaurant_keyword and parsed.food_keyword:
+        parsed.restaurant_keyword = parsed.food_keyword
+        parsed.food_keyword = ""
+        # If user says "No / Illa" while naming a DIFFERENT hotel or dish (e.g. "Illa anjappar"),
+    # run a fresh search instead of advancing through the old list.
+    if session["stage"] == "awaiting_restaurant_confirm" and parsed.intent in ("reject_no", "confirm_yes"):
+        cands = session.get("restaurant_candidates") or []
+        idx = session.get("restaurant_index", 0)
+        current_name = cands[idx]["name"] if 0 <= idx < len(cands) else ""
+        if parsed.restaurant_keyword and _name_match_score(parsed.restaurant_keyword, current_name) < 0.65:
+            parsed.intent = "search_food"
+        elif parsed.food_keyword or parsed.sort_preference != "default":
+            parsed.intent = "search_food"
+
+    elif session["stage"] == "awaiting_item_confirm" and parsed.intent in ("reject_no", "confirm_yes"):
+        cands = session.get("item_candidates") or []
+        idx = session.get("item_index", 0)
+        current_dish = cands[idx]["name"] if 0 <= idx < len(cands) else ""
+        if parsed.restaurant_keyword or parsed.sort_preference != "default":
+            parsed.intent = "search_food"
+        elif parsed.food_keyword and _name_match_score(parsed.food_keyword, current_dish) < 0.65:
+            parsed.intent = "search_food"
     english_reply = ""
     redirect_to: Optional[str] = None
 
@@ -573,7 +713,6 @@ async def handle_user_turn(
             )
             chosen_rest = cands[idx]
             prev_rest = session.get("selected_restaurant")
-            # Swiggy carts are single-restaurant; clear local items if switching restaurants
             if prev_rest and prev_rest.get("id") != chosen_rest["id"]:
                 session["cart_items"] = []
                 session["pending_order"] = None
@@ -659,23 +798,29 @@ async def handle_user_turn(
     # 7. New Food / Restaurant Search
     elif parsed.intent == "search_food" or parsed.food_keyword or parsed.restaurant_keyword:
         address_id = await _ensure_address(session, mcp)
-        if parsed.food_keyword:
+
+        # If user asked for a brand-new restaurant without mentioning a dish, clear old dish keyword
+        if parsed.restaurant_keyword and not parsed.food_keyword:
+            session["last_food_keyword"] = ""
+        elif parsed.food_keyword:
             session["last_food_keyword"] = parsed.food_keyword
+
         session["last_quantity"] = max(1, parsed.quantity or 1)
         session["last_veg_only"] = parsed.veg_only
 
         # Adding another dish from the same open restaurant
         if (
             session.get("selected_restaurant")
-            and session["stage"] == "ready_to_order"
+            and session["stage"] in ("awaiting_item_confirm", "ready_to_order")
             and parsed.food_keyword
             and not parsed.restaurant_keyword
             and parsed.sort_preference == "default"
         ):
             english_reply = await _fetch_menu_and_propose_item(session, mcp)
         else:
+            requested_restaurant = parsed.restaurant_keyword.strip()
             search_query = (
-                parsed.restaurant_keyword
+                requested_restaurant
                 or parsed.food_keyword
                 or session.get("last_food_keyword")
                 or "popular"
@@ -684,11 +829,40 @@ async def handle_user_turn(
                 address_id=address_id,
                 query=search_query,
             )
-            open_restaurants = _extract_open_restaurants(
-                search_data, sort_pref=parsed.sort_preference
+            all_restaurants = _parse_restaurants(search_data)
+            print(
+                f"[AURA DEBUG] query={search_query!r} | swiggy_returned="
+                f"{[(r['name'], r['availability_status']) for r in all_restaurants[:8]]}"
             )
 
-            if not open_restaurants:
+            # Also match against food_keyword if user typed a restaurant name without saying "hotel"
+            match_target = requested_restaurant or (
+                parsed.food_keyword.strip() if parsed.sort_preference == "default" else ""
+            )
+            open_restaurants, closed_match, found_name_match = _rank_restaurants(
+                all_restaurants,
+                target_name=match_target,
+                sort_pref=parsed.sort_preference,
+            )
+
+            if closed_match and not open_restaurants:
+                session["stage"] = "idle"
+                english_reply = (
+                    f"I found {closed_match['name']}, but it is currently closed on Swiggy. "
+                    "Tell me another restaurant or dish to search."
+                )
+            elif closed_match and open_restaurants:
+                session["restaurant_candidates"] = open_restaurants[:6]
+                session["restaurant_index"] = 0
+                session["stage"] = "awaiting_restaurant_confirm"
+                top = open_restaurants[0]
+                english_reply = (
+                    f"{closed_match['name']} is currently closed on Swiggy right now. "
+                    f"Instead, {top['name']} is open, rated {top['rating']} stars, "
+                    f"delivering in about {top['delivery_mins']} minutes. "
+                    "Want to check their menu? Say Yes or Next."
+                )
+            elif not open_restaurants:
                 english_reply = (
                     f"I could not find any open restaurants for '{search_query}' "
                     "delivering to your address right now. Try another dish or name."
@@ -703,11 +877,20 @@ async def handle_user_turn(
                     if session.get("last_food_keyword")
                     else ""
                 )
-                english_reply = (
-                    f"I found {top['name']}, rated {top['rating']} stars, "
-                    f"delivering in about {top['delivery_mins']} minutes. "
-                    f"Should I check their menu{dish_hint}? Say Yes, or say Next for another restaurant."
-                )
+
+                if requested_restaurant and not found_name_match:
+                    english_reply = (
+                        f"I could not find '{requested_restaurant}' open for delivery to your address. "
+                        f"The closest open match I found is {top['name']}, rated {top['rating']} stars, "
+                        f"delivering in about {top['delivery_mins']} minutes. "
+                        "Should I open their menu? Say Yes or Next."
+                    )
+                else:
+                    english_reply = (
+                        f"I found {top['name']}, rated {top['rating']} stars, "
+                        f"delivering in about {top['delivery_mins']} minutes. "
+                        f"Should I check their menu{dish_hint}? Say Yes, or say Next for another restaurant."
+                    )
 
     # 8. Small Talk / Fallback
     else:
@@ -757,7 +940,6 @@ async def confirm_and_place_order(
         )
 
     mcp = SwiggyFoodMCP(access_token)
-    # Single non-retried call — place_food_order is not idempotent
     raw_order = await mcp.place_food_order(
         address_id=str(address_id),
         payment_method="Cash",

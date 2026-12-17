@@ -26,10 +26,12 @@ import {
 } from "expo-audio";
 import * as Speech from "expo-speech";
 import { API_BASE_URL } from "../constants/config";
+import { ActiveOrder } from "./OrderTrackingScreen";
 
 interface HomeScreenProps {
   userId: string;
   onSwitchAccount: () => void;
+  onOrderPlaced: (order: ActiveOrder) => void;
 }
 
 interface CartItem {
@@ -57,6 +59,7 @@ const BAR_BASE_HEIGHTS: number[] = [10, 18, 24, 15, 22, 11];
 export default function HomeScreen({
   userId,
   onSwitchAccount,
+  onOrderPlaced,
 }: HomeScreenProps): React.JSX.Element {
   const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const recorderState = useAudioRecorderState(audioRecorder);
@@ -375,6 +378,10 @@ export default function HomeScreen({
         setPendingOrder(data.pending_order);
       }
       speakReply(replyText);
+
+      if (data.redirect_to === "tracking" && data.active_order) {
+        onOrderPlaced(data.active_order as ActiveOrder);
+      }
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -414,6 +421,10 @@ export default function HomeScreen({
       }
       setTypedQuery("");
       speakReply(replyText);
+
+      if (data.redirect_to === "tracking" && data.active_order) {
+        onOrderPlaced(data.active_order as ActiveOrder);
+      }
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -470,7 +481,12 @@ export default function HomeScreen({
       setPendingOrder(null);
       setAssistantNote(confirmationText);
       speakReply(confirmationText);
-      Alert.alert("Order Placed!", confirmationText);
+
+      if (data.redirect_to === "tracking" && data.active_order) {
+        onOrderPlaced(data.active_order as ActiveOrder);
+      } else {
+        Alert.alert("Order Placed!", confirmationText);
+      }
     } catch (err: unknown) {
       const msg =
         err instanceof Error ? err.message : "Order confirmation failed.";

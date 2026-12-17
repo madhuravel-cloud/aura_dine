@@ -11,16 +11,18 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import * as SecureStore from "expo-secure-store";
 import LoginScreen from "./screens/LoginScreen";
 import HomeScreen from "./screens/HomeScreen";
+import OrderTrackingScreen, { ActiveOrder } from "./screens/OrderTrackingScreen";
 import { API_BASE_URL } from "./constants/config";
 
-// Set to false once we start the FastAPI backend so real Swiggy login kicks in
-const PREVIEW_HOME_UI = true;
+// Keep false for live Swiggy login + backend calls over Tailscale
+const PREVIEW_HOME_UI = false;
 
 export default function App(): React.JSX.Element {
   const [checking, setChecking] = useState<boolean>(!PREVIEW_HOME_UI);
   const [activeUser, setActiveUser] = useState<string | null>(
     PREVIEW_HOME_UI ? "madhuravel" : null
   );
+  const [activeOrder, setActiveOrder] = useState<ActiveOrder | null>(null);
 
   const fadeAnim = useRef<Animated.Value>(new Animated.Value(1)).current;
 
@@ -63,6 +65,7 @@ export default function App(): React.JSX.Element {
   }, []);
 
   const handleLoginSuccess = (userId: string): void => {
+    setActiveOrder(null);
     setActiveUser(userId);
     runFadeIn();
   };
@@ -72,13 +75,46 @@ export default function App(): React.JSX.Element {
       try {
         await SecureStore.deleteItemAsync("aura_dine_user_id");
       } catch {
-        // Ignore storage errors in preview mode
+        // Ignore storage errors
       }
+      setActiveOrder(null);
       setActiveUser(null);
       runFadeIn();
     };
 
     void clearAndSwitch();
+  };
+
+  const handleOrderPlaced = (order: ActiveOrder): void => {
+    setActiveOrder(order);
+    runFadeIn();
+  };
+
+  const handleBackToHome = (): void => {
+    setActiveOrder(null);
+    runFadeIn();
+  };
+
+  const renderScreen = (): React.JSX.Element => {
+    if (!activeUser) {
+      return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
+    }
+    if (activeOrder) {
+      return (
+        <OrderTrackingScreen
+          userId={activeUser}
+          initialOrder={activeOrder}
+          onBackToHome={handleBackToHome}
+        />
+      );
+    }
+    return (
+      <HomeScreen
+        userId={activeUser}
+        onSwitchAccount={handleSwitchAccount}
+        onOrderPlaced={handleOrderPlaced}
+      />
+    );
   };
 
   return (
@@ -92,14 +128,7 @@ export default function App(): React.JSX.Element {
         </SafeAreaView>
       ) : (
         <Animated.View style={[styles.flex, { opacity: fadeAnim }]}>
-          {activeUser ? (
-            <HomeScreen
-              userId={activeUser}
-              onSwitchAccount={handleSwitchAccount}
-            />
-          ) : (
-            <LoginScreen onLoginSuccess={handleLoginSuccess} />
-          )}
+          {renderScreen()}
         </Animated.View>
       )}
     </SafeAreaProvider>
