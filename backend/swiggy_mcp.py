@@ -264,3 +264,25 @@ class SwiggyFoodMCP:
         """Fetch active and recent food orders (useful fallback for order IDs)."""
         async with httpx.AsyncClient() as client:
             return await self._call(client, "get_food_orders", {})
+            async def fetch_food_coupons(
+            self, address_id: str, restaurant_id: str
+        ) -> Dict[str, Any]:
+                return await self._call_tool(
+                "fetch_food_coupons",
+                {
+                    "addressId": address_id,
+                    "restaurantId": restaurant_id,
+                },
+            )
+
+    async def apply_food_coupon(
+            self, address_id: str, coupon_code: str
+        ) -> Dict[str, Any]:
+            return await self._call_tool(
+                "apply_food_coupon",
+                {
+                    "addressId": address_id,
+                    "couponCode": coupon_code,
+                },
+            )
+    

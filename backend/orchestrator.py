@@ -540,6 +540,14 @@ async def _sync_cart_with_swiggy(
 
     pending = _build_pending_order(session, live_cart)
     session["pending_order"] = pending
+
+    try:
+        applied_code, discounted_pending = await _apply_best_coupon(session, mcp)
+        if applied_code and discounted_pending:
+            return discounted_pending
+    except SwiggyMCPError:
+        pass
+
     return pending or {}
 
 
@@ -628,7 +636,40 @@ async def handle_user_turn(
             parsed.intent = "search_food"
     english_reply = ""
     redirect_to: Optional[str] = None
+    # 0. Apply Coupon / Offer Request
+    if re.search(r"\b(coupon|offer|offers|discount|promo)\b", lower_raw):
+        if not session.get("cart_items"):
+            english_reply = "Add an item to your cart first, then I will check for Swiggy offers."
+        else:
+            code_match = re.search(r"\b([A-Z]{3,}[0-9]{1,4})\b", raw_input.upper())
+            req_code = code_match.group(1) if code_match else ""
+            try:
+                applied_code, pending = await _apply_best_coupon(
+                    session, mcp, requested_code=req_code
+                )
+                if applied_code:
+                    new_total = pending.get("total_amount", 0)
+                    english_reply = (
+                        f"Applied coupon {applied_code}! Your discounted total is now "
+                        f"{new_total:.0f} rupees with Cash on Delivery."
+                    )
+                else:
+                    english_reply = (
+                        "No Cash on Delivery coupons are eligible for this cart right now. "
+                        "Some offers need a higher cart total or online payment."
+                    )
+            except SwiggyMCPError as exc:
+                english_reply = f"Could not apply that coupon right now: {exc}"
 
+        spoken_reply = await format_voice_reply(english_reply, session["language"])
+        return {
+            "transcript": parsed.transcript,
+            "reply": spoken_reply,
+            "stage": session["stage"],
+            "pending_order": session["pending_order"],
+            "active_order": session["active_order"],
+            "redirect_to": None,
+        }
     # 1. Live Order Tracking Request
     if parsed.intent == "track_order":
         tracking = await get_live_order_tracking(
@@ -1041,3 +1082,67 @@ async def handle_tracking_voice_query(
         "reply": result["reply"],
         "tracking": result["tracking"],
     }
+def _pick_applicable_coupon(
+    data: Dict[str, Any], requested_code: str = ""
+) -> Optional[Dict[str, Any]]:
+    body = _unwrap(data)
+    sections = body.get("coupon_sections") or body.get("couponSections") or []
+    all_coupons: List[Dict[str, Any]] = []
+
+    if isinstance(sections, list):
+        for sec in sections:
+            if isinstance(sec, dict) and isinstance(sec.get("coupons"), list):
+                all_coupons.extend(c for c in sec["coupons"] if isinstance(c, dict))
+    elif isinstance(body.get("coupons"), list):
+        all_coupons.extend(c for c in body["coupons"] if isinstance(c, dict))
+
+    if requested_code:
+        req = requested_code.strip().upper()
+        for c in all_coupons:
+            code = str(c.get("id") or c.get("couponCode") or "").upper()
+            if code == req:
+                return c
+
+    # Pick the first COD-applicable coupon Swiggy returns
+    for c in all_coupons:
+        if c.get("applicable") is True:
+            return c
+    return None
+
+
+async def _apply_best_coupon(
+    session: Dict[str, Any],
+    mcp: SwiggyFoodMCP,
+    requested_code: str = "",
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Fetch available coupons, apply the best/requested one, and refresh cart."""
+    address_id = await _ensure_address(session, mcp)
+    rest = session.get("selected_restaurant")
+    if not rest or not session.get("cart_items"):
+        return None, session.get("pending_order") or {}
+
+    code_to_apply = requested_code.strip().upper()
+    if not code_to_apply:
+        coupon_data = await mcp.fetch_food_coupons(
+            address_id=address_id,
+            restaurant_id=rest["id"],
+        )
+        chosen = _pick_applicable_coupon(coupon_data)
+        if not chosen:
+            return None, session.get("pending_order") or {}
+        code_to_apply = str(chosen.get("id") or chosen.get("couponCode") or "").strip()
+
+    if not code_to_apply:
+        return None, session.get("pending_order") or {}
+
+    await mcp.apply_food_coupon(address_id=address_id, coupon_code=code_to_apply)
+
+    live_cart = await mcp.get_food_cart(
+        address_id=address_id,
+        restaurant_name=rest["name"],
+    )
+    pending = _build_pending_order(session, live_cart)
+    if pending:
+        pending["applied_coupon"] = code_to_apply
+    session["pending_order"] = pending
+    return code_to_apply, pending or {}
