@@ -6,6 +6,7 @@ from keyword_extractor import ExtractedIntent, extract_intent, format_voice_repl
 from swiggy_mcp import SwiggyFoodMCP, SwiggyMCPError
 
 MAX_COD_AMOUNT = 1000.0
+TOP_OPTIONS_LIMIT = 5
 GENERIC_RESTAURANT_WORDS = {"hotel", "hotels", "restaurant", "restaurants"}
 GREETING_WORDS = {"hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye"}
 
@@ -81,7 +82,7 @@ def _normalize_name(text: str, strip_generic: bool = False) -> str:
 
 
 def _name_match_score(query: str, candidate_name: str) -> float:
-    """Return 0.0-1.0 similarity between a requested hotel name and a Swiggy restaurant."""
+    """Return 0.0-1.0 similarity between a requested name and a Swiggy candidate."""
     q_full = _normalize_name(query, strip_generic=False)
     c_full = _normalize_name(candidate_name, strip_generic=False)
     q_core = _normalize_name(query, strip_generic=True)
@@ -180,6 +181,12 @@ def _parse_restaurants(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             info.get("totalRatings") or info.get("totalRatingsString"),
             default=0,
         )
+        cuisines = info.get("cuisines")
+        cuisine_str = (
+            ", ".join(str(c) for c in cuisines[:2])
+            if isinstance(cuisines, list) and cuisines
+            else ""
+        )
 
         parsed.append(
             {
@@ -188,6 +195,7 @@ def _parse_restaurants(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "rating": round(rating, 1),
                 "delivery_mins": delivery_mins,
                 "rating_count": rating_count,
+                "cuisines": cuisine_str,
                 "is_open": is_open,
                 "availability_status": status or ("OPEN" if is_open else "CLOSED"),
             }
@@ -201,10 +209,7 @@ def _rank_restaurants(
     target_name: str = "",
     sort_pref: str = "default",
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], bool]:
-    """
-    Returns (ordered_open_restaurants, closed_exact_match, found_name_match).
-    Always prioritizes the hotel name the user actually asked for.
-    """
+    """Return (ordered_open_restaurants, closed_exact_match, found_name_match)."""
     open_list = [r for r in all_restaurants if r["is_open"]]
     closed_list = [r for r in all_restaurants if not r["is_open"]]
 
@@ -224,7 +229,6 @@ def _rank_restaurants(
         best_open_score = scored_open[0][0] if scored_open else 0.0
         best_closed_score = scored_closed[0][0] if scored_closed else 0.0
 
-        # Requested hotel matched a closed restaurant much better than any open one
         if best_closed_score >= 0.6 and best_closed_score > best_open_score + 0.15:
             return [t[2] for t in scored_open], scored_closed[0][2], False
 
@@ -328,6 +332,60 @@ def _extract_matching_items(
     return pool[:10]
 
 
+def _format_restaurant_options(restaurants: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for r in restaurants[:TOP_OPTIONS_LIMIT]:
+        sub_parts = [f"{r['delivery_mins']} mins"]
+        if r.get("cuisines"):
+            sub_parts.append(r["cuisines"])
+        out.append(
+            {
+                "id": r["id"],
+                "type": "restaurant",
+                "title": r["name"],
+                "subtitle": " • ".join(sub_parts),
+                "badge": f"★ {r['rating']}",
+            }
+        )
+    return out
+
+
+def _format_item_options(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for d in items[:TOP_OPTIONS_LIMIT]:
+        out.append(
+            {
+                "id": d["id"],
+                "type": "item",
+                "title": d["name"],
+                "subtitle": "Veg" if d.get("is_veg") else "Non-Veg",
+                "badge": f"₹{d['price']:.0f}" if d.get("price", 0) > 0 else "Add",
+                "is_veg": bool(d.get("is_veg")),
+                "price": float(d.get("price", 0)),
+            }
+        )
+    return out
+
+
+def _current_ui_options(session: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[str], str]:
+    """Return (options_list, options_type, options_title) for the current session state."""
+    stage = session.get("stage")
+    if stage == "awaiting_restaurant_confirm" and session.get("restaurant_candidates"):
+        return (
+            _format_restaurant_options(session["restaurant_candidates"]),
+            "restaurants",
+            "Top Restaurants to Choose",
+        )
+    if stage in ("awaiting_item_confirm", "ready_to_order") and session.get("item_candidates"):
+        rest_name = (session.get("selected_restaurant") or {}).get("name", "Menu")
+        return (
+            _format_item_options(session["item_candidates"]),
+            "items",
+            f"Top Dishes • {rest_name}",
+        )
+    return [], None, ""
+
+
 def _build_pending_order(
     session: Dict[str, Any], swiggy_cart_data: Optional[Dict[str, Any]] = None
 ) -> Optional[Dict[str, Any]]:
@@ -341,7 +399,7 @@ def _build_pending_order(
     body = _unwrap(swiggy_cart_data) if isinstance(swiggy_cart_data, dict) else {}
     pricing = body.get("pricing") if isinstance(body.get("pricing"), dict) else {}
     for container in (pricing, body):
-        for key in ("finalAmount", "payableAmount", "totalAmount", "cartTotal", "grandTotal", "toPay"):
+        for key in ("to_pay", "finalAmount", "payableAmount", "totalAmount", "cartTotal", "grandTotal", "toPay"):
             if key in container and container[key] is not None:
                 parsed_total = _to_float(container[key], default=0.0)
                 if parsed_total > 0:
@@ -464,7 +522,7 @@ async def _ensure_address(session: Dict[str, Any], mcp: SwiggyFoodMCP) -> str:
     return addr_id
 
 
-async def _fetch_menu_and_propose_item(
+async def _fetch_menu_and_list_items(
     session: Dict[str, Any], mcp: SwiggyFoodMCP
 ) -> str:
     address_id = await _ensure_address(session, mcp)
@@ -493,22 +551,21 @@ async def _fetch_menu_and_propose_item(
         items = _extract_matching_items(full_menu, keyword, veg_only=veg_only)
 
     if not items:
+        session["item_candidates"] = []
         session["stage"] = "ready_to_order" if session["cart_items"] else "idle"
         return (
             f"I opened {rest['name']}, but could not find '{keyword or 'that dish'}' "
-            "in stock right now. Tell me another dish or restaurant to try."
+            "in stock right now. Tell me another dish or restaurant."
         )
 
-    session["item_candidates"] = items
+    session["item_candidates"] = items[:TOP_OPTIONS_LIMIT]
     session["item_index"] = 0
     session["stage"] = "awaiting_item_confirm"
 
-    dish = items[0]
-    qty = max(1, int(session.get("last_quantity", 1)))
-    price_part = f" for {dish['price']:.0f} rupees each" if dish["price"] > 0 else ""
+    top_names = ", ".join(d["name"] for d in session["item_candidates"][:3])
     return (
-        f"At {rest['name']}, I found {dish['name']}{price_part}. "
-        f"Should I add {qty} to your cart? Say Yes to add, or Next to hear another item."
+        f"Here are the top dishes at {rest['name']}, including {top_names}. "
+        "Tap any dish to add it to your cart, or say its number."
     )
 
 
@@ -540,34 +597,144 @@ async def _sync_cart_with_swiggy(
 
     pending = _build_pending_order(session, live_cart)
     session["pending_order"] = pending
-
-    try:
-        applied_code, discounted_pending = await _apply_best_coupon(session, mcp)
-        if applied_code and discounted_pending:
-            return discounted_pending
-    except SwiggyMCPError:
-        pass
-
     return pending or {}
+
+
+async def _add_dish_to_cart(
+    session: Dict[str, Any], mcp: SwiggyFoodMCP, dish: Dict[str, Any], qty: int
+) -> str:
+    current_total = sum(it["price"] * it["quantity"] for it in session["cart_items"])
+    projected_total = current_total + (dish["price"] * qty)
+
+    if projected_total > MAX_COD_AMOUNT:
+        return (
+            f"Adding {qty} {dish['name']} brings your total to {projected_total:.0f} rupees, "
+            "which is over Swiggy's 1,000 rupee Cash on Delivery limit."
+        )
+
+    existing = next((it for it in session["cart_items"] if it["id"] == dish["id"]), None)
+    if existing:
+        existing["quantity"] += qty
+    else:
+        session["cart_items"].append(
+            {
+                "id": dish["id"],
+                "name": dish["name"],
+                "quantity": qty,
+                "price": dish["price"],
+            }
+        )
+
+    pending = await _sync_cart_with_swiggy(session, mcp)
+    session["stage"] = "ready_to_order"
+    total_amt = pending.get("total_amount", projected_total)
+    return (
+        f"Added {qty} {dish['name']}. Cart total is {total_amt:.0f} rupees on Cash on Delivery. "
+        "Tap another dish to add more, or tap Confirm to place your order."
+    )
+
+
+def _pick_applicable_coupon(
+    data: Dict[str, Any], requested_code: str = ""
+) -> Optional[Dict[str, Any]]:
+    body = _unwrap(data)
+    sections = body.get("coupon_sections") or body.get("couponSections") or []
+    all_coupons: List[Dict[str, Any]] = []
+
+    if isinstance(sections, list):
+        for sec in sections:
+            if isinstance(sec, dict) and isinstance(sec.get("coupons"), list):
+                all_coupons.extend(c for c in sec["coupons"] if isinstance(c, dict))
+    elif isinstance(body.get("coupons"), list):
+        all_coupons.extend(c for c in body["coupons"] if isinstance(c, dict))
+
+    if requested_code:
+        req = requested_code.strip().upper()
+        for c in all_coupons:
+            code = str(c.get("id") or c.get("couponCode") or "").upper()
+            if code == req:
+                return c
+
+    for c in all_coupons:
+        if c.get("applicable") is True:
+            return c
+    return None
+
+
+async def _apply_best_coupon(
+    session: Dict[str, Any],
+    mcp: SwiggyFoodMCP,
+    requested_code: str = "",
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    if not hasattr(mcp, "fetch_food_coupons") or not hasattr(mcp, "apply_food_coupon"):
+        raise SwiggyMCPError("Coupon tools are not enabled in swiggy_mcp.py yet.")
+
+    address_id = await _ensure_address(session, mcp)
+    rest = session.get("selected_restaurant")
+    if not rest or not session.get("cart_items"):
+        return None, session.get("pending_order") or {}
+
+    code_to_apply = requested_code.strip().upper()
+    if not code_to_apply:
+        coupon_data = await mcp.fetch_food_coupons(
+            address_id=address_id,
+            restaurant_id=rest["id"],
+        )
+        chosen = _pick_applicable_coupon(coupon_data)
+        if not chosen:
+            return None, session.get("pending_order") or {}
+        code_to_apply = str(chosen.get("id") or chosen.get("couponCode") or "").strip()
+
+    if not code_to_apply:
+        return None, session.get("pending_order") or {}
+
+    await mcp.apply_food_coupon(address_id=address_id, coupon_code=code_to_apply)
+
+    live_cart = await mcp.get_food_cart(
+        address_id=address_id,
+        restaurant_name=rest["name"],
+    )
+    pending = _build_pending_order(session, live_cart)
+    if pending:
+        pending["applied_coupon"] = code_to_apply
+    session["pending_order"] = pending
+    return code_to_apply, pending or {}
 
 
 def _get_context_hint(session: Dict[str, Any]) -> str:
     stage = session["stage"]
     if stage == "awaiting_restaurant_confirm":
-        cands = session.get("restaurant_candidates") or []
-        idx = session.get("restaurant_index", 0)
-        if 0 <= idx < len(cands):
-            return f"Proposed restaurant: {cands[idx]['name']}. Waiting for Yes/No/Next."
-    if stage == "awaiting_item_confirm":
-        cands = session.get("item_candidates") or []
-        idx = session.get("item_index", 0)
-        if 0 <= idx < len(cands):
-            return f"Proposed dish: {cands[idx]['name']}. Waiting for Yes/No/Next to add to cart."
-    if stage == "ready_to_order" and session.get("selected_restaurant"):
-        return f"Cart open at {session['selected_restaurant']['name']}. User can add more dishes or tap Confirm."
+        names = [r["name"] for r in (session.get("restaurant_candidates") or [])[:5]]
+        return f"Showing top restaurants: {', '.join(names)}. User can pick by number/name or search another."
+    if stage in ("awaiting_item_confirm", "ready_to_order") and session.get("selected_restaurant"):
+        names = [d["name"] for d in (session.get("item_candidates") or [])[:5]]
+        return (
+            f"Viewing menu of {session['selected_restaurant']['name']}: {', '.join(names)}. "
+            "User can pick a dish by number/name, search another dish, or tap Confirm."
+        )
     if stage == "tracking" and session.get("active_order"):
         return f"Tracking active order from {session['active_order'].get('restaurant_name', '')}."
     return "No active restaurant or cart yet. Note: in Indian English, 'hotel' means restaurant."
+
+
+def _build_turn_response(
+    session: Dict[str, Any],
+    transcript: str,
+    reply: str,
+    redirect_to: Optional[str] = None,
+) -> Dict[str, Any]:
+    options, options_type, options_title = _current_ui_options(session)
+    return {
+        "transcript": transcript,
+        "reply": reply,
+        "stage": session["stage"],
+        "pending_order": session["pending_order"],
+        "active_order": session["active_order"],
+        "redirect_to": redirect_to,
+        "options": options,
+        "options_type": options_type,
+        "options_title": options_title,
+    }
 
 
 # ----------------------------------------------------------------------
@@ -581,10 +748,53 @@ async def handle_user_turn(
     audio_bytes: Optional[bytes] = None,
     audio_mime_type: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Extract keywords with Gemini, then run hardcoded Swiggy MCP calls with confirmations."""
+    """Direct tap selection OR Gemini keyword extraction + Swiggy MCP top options."""
     session = get_session(user_id)
     mcp = SwiggyFoodMCP(access_token)
 
+    # Fast-path 1: User tapped a restaurant option directly in the UI (zero Gemini latency)
+    if text and text.startswith("__SELECT_RESTAURANT__:"):
+        rest_id = text.split(":", 1)[1].strip()
+        chosen = next(
+            (r for r in session.get("restaurant_candidates", []) if r["id"] == rest_id),
+            None,
+        )
+        if not chosen:
+            reply = await format_voice_reply(
+                "Please search again to pick a restaurant.", session["language"]
+            )
+            return _build_turn_response(session, "", reply)
+
+        prev_rest = session.get("selected_restaurant")
+        if prev_rest and prev_rest.get("id") != chosen["id"]:
+            session["cart_items"] = []
+            session["pending_order"] = None
+
+        session["selected_restaurant"] = chosen
+        english_reply = await _fetch_menu_and_list_items(session, mcp)
+        spoken_reply = await format_voice_reply(english_reply, session["language"])
+        return _build_turn_response(session, chosen["name"], spoken_reply)
+
+    # Fast-path 2: User tapped a dish option directly in the UI (zero Gemini latency)
+    if text and text.startswith("__SELECT_ITEM__:"):
+        item_id = text.split(":", 1)[1].strip()
+        dish = next(
+            (d for d in session.get("item_candidates", []) if d["id"] == item_id),
+            None,
+        )
+        if not dish:
+            reply = await format_voice_reply(
+                "Could not find that dish. Pick another option or search again.",
+                session["language"],
+            )
+            return _build_turn_response(session, "", reply)
+
+        qty = max(1, int(session.get("last_quantity", 1)))
+        english_reply = await _add_dish_to_cart(session, mcp, dish, qty)
+        spoken_reply = await format_voice_reply(english_reply, session["language"])
+        return _build_turn_response(session, dish["name"], spoken_reply)
+
+    # Normal voice/text turn -> extract structured intent with Gemini
     parsed: ExtractedIntent = await extract_intent(
         stage=session["stage"],
         context_hint=_get_context_hint(session),
@@ -597,7 +807,6 @@ async def handle_user_turn(
     if parsed.language:
         session["language"] = parsed.language
 
-    # Rescue Indian-English "hotel <name>" or bare typed hotel names if Gemini missed them
     raw_input = (text or parsed.transcript or "").strip()
     lower_raw = raw_input.lower()
     mentions_hotel = bool(re.search(r"\b(hotel|restaurant)\b", lower_raw))
@@ -615,27 +824,38 @@ async def handle_user_turn(
     if mentions_hotel and not parsed.restaurant_keyword and parsed.food_keyword:
         parsed.restaurant_keyword = parsed.food_keyword
         parsed.food_keyword = ""
-        # If user says "No / Illa" while naming a DIFFERENT hotel or dish (e.g. "Illa anjappar"),
-    # run a fresh search instead of advancing through the old list.
-    if session["stage"] == "awaiting_restaurant_confirm" and parsed.intent in ("reject_no", "confirm_yes"):
+
+    # If user says a hotel/dish name while options are visible: select if it matches one, else search fresh
+    if session["stage"] == "awaiting_restaurant_confirm" and parsed.intent in ("reject_no", "confirm_yes", "search_food"):
         cands = session.get("restaurant_candidates") or []
-        idx = session.get("restaurant_index", 0)
-        current_name = cands[idx]["name"] if 0 <= idx < len(cands) else ""
-        if parsed.restaurant_keyword and _name_match_score(parsed.restaurant_keyword, current_name) < 0.65:
-            parsed.intent = "search_food"
+        if parsed.restaurant_keyword:
+            best = max(
+                ((_name_match_score(parsed.restaurant_keyword, r["name"]), i) for i, r in enumerate(cands)),
+                default=(0.0, -1),
+            )
+            if best[0] >= 0.72 and best[1] >= 0:
+                parsed.intent = "pick_option"
+                parsed.option_index = best[1] + 1
+            else:
+                parsed.intent = "search_food"
         elif parsed.food_keyword or parsed.sort_preference != "default":
             parsed.intent = "search_food"
 
-    elif session["stage"] == "awaiting_item_confirm" and parsed.intent in ("reject_no", "confirm_yes"):
+    elif session["stage"] in ("awaiting_item_confirm", "ready_to_order") and parsed.intent in ("reject_no", "confirm_yes", "search_food"):
         cands = session.get("item_candidates") or []
-        idx = session.get("item_index", 0)
-        current_dish = cands[idx]["name"] if 0 <= idx < len(cands) else ""
         if parsed.restaurant_keyword or parsed.sort_preference != "default":
             parsed.intent = "search_food"
-        elif parsed.food_keyword and _name_match_score(parsed.food_keyword, current_dish) < 0.65:
-            parsed.intent = "search_food"
-    english_reply = ""
-    redirect_to: Optional[str] = None
+        elif parsed.food_keyword:
+            best = max(
+                ((_name_match_score(parsed.food_keyword, d["name"]), i) for i, d in enumerate(cands)),
+                default=(0.0, -1),
+            )
+            if best[0] >= 0.78 and best[1] >= 0:
+                parsed.intent = "pick_option"
+                parsed.option_index = best[1] + 1
+            else:
+                parsed.intent = "search_food"
+
     # 0. Apply Coupon / Offer Request
     if re.search(r"\b(coupon|offer|offers|discount|promo)\b", lower_raw):
         if not session.get("cart_items"):
@@ -650,26 +870,22 @@ async def handle_user_turn(
                 if applied_code:
                     new_total = pending.get("total_amount", 0)
                     english_reply = (
-                        f"Applied coupon {applied_code}! Your discounted total is now "
-                        f"{new_total:.0f} rupees with Cash on Delivery."
+                        f"Applied coupon {applied_code}. Your discounted total is now "
+                        f"{new_total:.0f} rupees on Cash on Delivery."
                     )
                 else:
                     english_reply = (
-                        "No Cash on Delivery coupons are eligible for this cart right now. "
-                        "Some offers need a higher cart total or online payment."
+                        "No Cash on Delivery coupons are eligible for this cart right now."
                     )
             except SwiggyMCPError as exc:
                 english_reply = f"Could not apply that coupon right now: {exc}"
 
         spoken_reply = await format_voice_reply(english_reply, session["language"])
-        return {
-            "transcript": parsed.transcript,
-            "reply": spoken_reply,
-            "stage": session["stage"],
-            "pending_order": session["pending_order"],
-            "active_order": session["active_order"],
-            "redirect_to": None,
-        }
+        return _build_turn_response(session, parsed.transcript, spoken_reply)
+
+    english_reply = ""
+    redirect_to: Optional[str] = None
+
     # 1. Live Order Tracking Request
     if parsed.intent == "track_order":
         tracking = await get_live_order_tracking(
@@ -677,14 +893,13 @@ async def handle_user_turn(
             access_token=access_token,
             language=session["language"],
         )
-        return {
-            "transcript": parsed.transcript,
-            "reply": tracking["reply"],
-            "stage": session["stage"],
-            "pending_order": session["pending_order"],
-            "active_order": tracking["tracking"],
-            "redirect_to": "tracking" if tracking["tracking"].get("order_id") else None,
-        }
+        session["active_order"] = tracking["tracking"]
+        return _build_turn_response(
+            session,
+            parsed.transcript,
+            tracking["reply"],
+            redirect_to="tracking" if tracking["tracking"].get("order_id") else None,
+        )
 
     # 2. Clear Cart
     if parsed.intent == "clear_cart":
@@ -695,8 +910,10 @@ async def handle_user_turn(
         session["cart_items"] = []
         session["pending_order"] = None
         session["selected_restaurant"] = None
+        session["item_candidates"] = []
+        session["restaurant_candidates"] = []
         session["stage"] = "idle"
-        english_reply = "Your cart is cleared. Tell me what you feel like eating now."
+        english_reply = "Your cart is cleared. Tell me what you want to eat now."
 
     # 3. Remove Specific Item from Cart
     elif parsed.intent == "remove_item":
@@ -714,7 +931,7 @@ async def handle_user_turn(
             except SwiggyMCPError:
                 pass
             session["pending_order"] = None
-            session["stage"] = "idle"
+            session["stage"] = "awaiting_item_confirm" if session["item_candidates"] else "idle"
             english_reply = f"Removed {parsed.food_keyword}. Your cart is now empty."
         else:
             pending = await _sync_cart_with_swiggy(session, mcp)
@@ -723,34 +940,20 @@ async def handle_user_turn(
                 f"{pending.get('total_amount', 0):.0f} rupees."
             )
 
-    # 4. Confirming a Proposed Restaurant
+    # 4. Picking a Restaurant from the Top List (by voice number/name or "Yes")
     elif session["stage"] == "awaiting_restaurant_confirm" and parsed.intent in (
         "confirm_yes",
-        "reject_no",
         "pick_option",
     ):
         cands = session["restaurant_candidates"]
-        if parsed.intent == "reject_no":
-            next_idx = session["restaurant_index"] + 1
-            if next_idx < len(cands):
-                session["restaurant_index"] = next_idx
-                r = cands[next_idx]
-                english_reply = (
-                    f"Next option is {r['name']}, rated {r['rating']} stars, "
-                    f"delivering in about {r['delivery_mins']} minutes. "
-                    "Should I open their menu? Say Yes or Next."
-                )
-            else:
-                session["stage"] = "idle"
-                english_reply = (
-                    "Those were the top open restaurants nearby. "
-                    "Tell me another dish or restaurant name to search."
-                )
+        if not cands:
+            session["stage"] = "idle"
+            english_reply = "Tell me which dish or restaurant you want to search."
         else:
             idx = (
                 parsed.option_index - 1
                 if parsed.intent == "pick_option" and 1 <= parsed.option_index <= len(cands)
-                else session["restaurant_index"]
+                else 0
             )
             chosen_rest = cands[idx]
             prev_rest = session.get("selected_restaurant")
@@ -759,76 +962,31 @@ async def handle_user_turn(
                 session["pending_order"] = None
 
             session["selected_restaurant"] = chosen_rest
-            english_reply = await _fetch_menu_and_propose_item(session, mcp)
+            english_reply = await _fetch_menu_and_list_items(session, mcp)
 
-    # 5. Confirming a Proposed Dish to Add to Cart
-    elif session["stage"] == "awaiting_item_confirm" and parsed.intent in (
-        "confirm_yes",
-        "reject_no",
-        "pick_option",
-    ):
+    # 5. Picking a Dish from the Top List (by voice number/name or "Yes")
+    elif session["stage"] in ("awaiting_item_confirm", "ready_to_order") and parsed.intent == "pick_option":
         cands = session["item_candidates"]
-        if parsed.intent == "reject_no":
-            next_idx = session["item_index"] + 1
-            if next_idx < len(cands):
-                session["item_index"] = next_idx
-                dish = cands[next_idx]
-                qty = max(1, int(session.get("last_quantity", 1)))
-                english_reply = (
-                    f"How about {dish['name']} for {dish['price']:.0f} rupees? "
-                    f"Should I add {qty} to your cart? Say Yes or Next."
-                )
-            else:
-                session["stage"] = "ready_to_order" if session["cart_items"] else "idle"
-                english_reply = (
-                    "No more matching dishes here. Ask for another dish name or restaurant."
-                )
+        if not cands:
+            english_reply = "Tell me which dish you want to add."
         else:
             idx = (
                 parsed.option_index - 1
-                if parsed.intent == "pick_option" and 1 <= parsed.option_index <= len(cands)
-                else session["item_index"]
+                if 1 <= parsed.option_index <= len(cands)
+                else 0
             )
-            dish = cands[idx]
-            qty = max(1, int(session.get("last_quantity", 1)))
+            qty = max(1, int(parsed.quantity or session.get("last_quantity", 1)))
+            english_reply = await _add_dish_to_cart(session, mcp, cands[idx], qty)
 
-            current_total = sum(
-                it["price"] * it["quantity"] for it in session["cart_items"]
-            )
-            projected_total = current_total + (dish["price"] * qty)
-            if projected_total > MAX_COD_AMOUNT:
-                english_reply = (
-                    f"Adding {qty} {dish['name']} would bring your total to "
-                    f"{projected_total:.0f} rupees, which is over Swiggy's 1,000 rupee "
-                    "Cash on Delivery limit. Try a smaller quantity or a different dish."
-                )
-            else:
-                existing = next(
-                    (it for it in session["cart_items"] if it["id"] == dish["id"]),
-                    None,
-                )
-                if existing:
-                    existing["quantity"] += qty
-                else:
-                    session["cart_items"].append(
-                        {
-                            "id": dish["id"],
-                            "name": dish["name"],
-                            "quantity": qty,
-                            "price": dish["price"],
-                        }
-                    )
+    elif session["stage"] == "awaiting_item_confirm" and parsed.intent == "confirm_yes":
+        cands = session["item_candidates"]
+        if cands:
+            qty = max(1, int(parsed.quantity or session.get("last_quantity", 1)))
+            english_reply = await _add_dish_to_cart(session, mcp, cands[0], qty)
+        else:
+            english_reply = "Tap a dish from the list or tell me what dish you want."
 
-                pending = await _sync_cart_with_swiggy(session, mcp)
-                session["stage"] = "ready_to_order"
-                total_amt = pending.get("total_amount", projected_total)
-                english_reply = (
-                    f"Added {qty} {dish['name']} to your cart. "
-                    f"Your total is {total_amt:.0f} rupees with Cash on Delivery. "
-                    "Tell me if you want anything else, or tap the purple Confirm button to order."
-                )
-
-    # 6. Voice "Yes" when cart is already ready -> remind user to tap Confirm for safety
+    # 6. Voice "Yes" when cart is ready -> safety reminder to tap Confirm
     elif session["stage"] == "ready_to_order" and parsed.intent == "confirm_yes":
         total = (session.get("pending_order") or {}).get("total_amount", 0)
         english_reply = (
@@ -836,11 +994,10 @@ async def handle_user_turn(
             f"to place your {total:.0f} rupee Cash on Delivery order."
         )
 
-    # 7. New Food / Restaurant Search
+    # 7. New Food / Restaurant Search -> Return Top 5 Options to Choose From
     elif parsed.intent == "search_food" or parsed.food_keyword or parsed.restaurant_keyword:
         address_id = await _ensure_address(session, mcp)
 
-        # If user asked for a brand-new restaurant without mentioning a dish, clear old dish keyword
         if parsed.restaurant_keyword and not parsed.food_keyword:
             session["last_food_keyword"] = ""
         elif parsed.food_keyword:
@@ -849,7 +1006,7 @@ async def handle_user_turn(
         session["last_quantity"] = max(1, parsed.quantity or 1)
         session["last_veg_only"] = parsed.veg_only
 
-        # Adding another dish from the same open restaurant
+        # Searching another dish inside the already-selected hotel
         if (
             session.get("selected_restaurant")
             and session["stage"] in ("awaiting_item_confirm", "ready_to_order")
@@ -857,7 +1014,7 @@ async def handle_user_turn(
             and not parsed.restaurant_keyword
             and parsed.sort_preference == "default"
         ):
-            english_reply = await _fetch_menu_and_propose_item(session, mcp)
+            english_reply = await _fetch_menu_and_list_items(session, mcp)
         else:
             requested_restaurant = parsed.restaurant_keyword.strip()
             search_query = (
@@ -876,7 +1033,6 @@ async def handle_user_turn(
                 f"{[(r['name'], r['availability_status']) for r in all_restaurants[:8]]}"
             )
 
-            # Also match against food_keyword if user typed a restaurant name without saying "hotel"
             match_target = requested_restaurant or (
                 parsed.food_keyword.strip() if parsed.sort_preference == "default" else ""
             )
@@ -887,77 +1043,60 @@ async def handle_user_turn(
             )
 
             if closed_match and not open_restaurants:
+                session["restaurant_candidates"] = []
                 session["stage"] = "idle"
                 english_reply = (
-                    f"I found {closed_match['name']}, but it is currently closed on Swiggy. "
-                    "Tell me another restaurant or dish to search."
-                )
-            elif closed_match and open_restaurants:
-                session["restaurant_candidates"] = open_restaurants[:6]
-                session["restaurant_index"] = 0
-                session["stage"] = "awaiting_restaurant_confirm"
-                top = open_restaurants[0]
-                english_reply = (
-                    f"{closed_match['name']} is currently closed on Swiggy right now. "
-                    f"Instead, {top['name']} is open, rated {top['rating']} stars, "
-                    f"delivering in about {top['delivery_mins']} minutes. "
-                    "Want to check their menu? Say Yes or Next."
+                    f"{closed_match['name']} is currently closed on Swiggy. "
+                    "Try another hotel or dish name."
                 )
             elif not open_restaurants:
+                session["restaurant_candidates"] = []
                 english_reply = (
-                    f"I could not find any open restaurants for '{search_query}' "
-                    "delivering to your address right now. Try another dish or name."
+                    f"No open restaurants found for '{search_query}' at your address right now. "
+                    "Try another dish or hotel name."
                 )
             else:
-                session["restaurant_candidates"] = open_restaurants[:6]
+                top_list = open_restaurants[:TOP_OPTIONS_LIMIT]
+                session["restaurant_candidates"] = top_list
                 session["restaurant_index"] = 0
+                session["item_candidates"] = []
                 session["stage"] = "awaiting_restaurant_confirm"
-                top = open_restaurants[0]
-                dish_hint = (
-                    f" for {session['last_food_keyword']}"
-                    if session.get("last_food_keyword")
-                    else ""
-                )
 
-                if requested_restaurant and not found_name_match:
+                top_names = ", ".join(r["name"] for r in top_list[:3])
+                if closed_match:
                     english_reply = (
-                        f"I could not find '{requested_restaurant}' open for delivery to your address. "
-                        f"The closest open match I found is {top['name']}, rated {top['rating']} stars, "
-                        f"delivering in about {top['delivery_mins']} minutes. "
-                        "Should I open their menu? Say Yes or Next."
+                        f"{closed_match['name']} is closed right now. "
+                        f"Here are the top open options instead, including {top_names}. "
+                        "Tap one to view its menu."
+                    )
+                elif requested_restaurant and not found_name_match:
+                    english_reply = (
+                        f"'{requested_restaurant}' isn't open for delivery right now. "
+                        f"Here are the closest open hotels, including {top_names}. "
+                        "Tap one to pick it."
                     )
                 else:
                     english_reply = (
-                        f"I found {top['name']}, rated {top['rating']} stars, "
-                        f"delivering in about {top['delivery_mins']} minutes. "
-                        f"Should I check their menu{dish_hint}? Say Yes, or say Next for another restaurant."
+                        f"Here are the top {len(top_list)} open restaurants, including {top_names}. "
+                        "Tap one to see its menu, or say the number."
                     )
 
-    # 8. Small Talk / Fallback
+    # 8. Fallback
     else:
         if session["stage"] == "ready_to_order" and session.get("pending_order"):
             total = session["pending_order"]["total_amount"]
             english_reply = (
                 f"Your cart total is {total:.0f} rupees. "
-                "Tap the purple Confirm button to place your Cash on Delivery order, "
-                "or tell me another dish to add."
+                "Tap a dish to add more, or tap the purple Confirm button to order."
             )
         else:
             english_reply = (
-                "Hi! Tell me what dish or restaurant you want, "
-                "like masala dosa or biryani, and I will check Swiggy for you."
+                "Tell me what dish or hotel you want, like dosa, biryani, or Anjappar, "
+                "and I will show the top open choices."
             )
 
     spoken_reply = await format_voice_reply(english_reply, session["language"])
-
-    return {
-        "transcript": parsed.transcript,
-        "reply": spoken_reply,
-        "stage": session["stage"],
-        "pending_order": session["pending_order"],
-        "active_order": session["active_order"],
-        "redirect_to": redirect_to,
-    }
+    return _build_turn_response(session, parsed.transcript, spoken_reply, redirect_to=redirect_to)
 
 
 async def confirm_and_place_order(
@@ -1001,6 +1140,8 @@ async def confirm_and_place_order(
     session["active_order"] = active_order
     session["pending_order"] = None
     session["cart_items"] = []
+    session["restaurant_candidates"] = []
+    session["item_candidates"] = []
     session["stage"] = "tracking"
 
     english_reply = (
@@ -1082,67 +1223,3 @@ async def handle_tracking_voice_query(
         "reply": result["reply"],
         "tracking": result["tracking"],
     }
-def _pick_applicable_coupon(
-    data: Dict[str, Any], requested_code: str = ""
-) -> Optional[Dict[str, Any]]:
-    body = _unwrap(data)
-    sections = body.get("coupon_sections") or body.get("couponSections") or []
-    all_coupons: List[Dict[str, Any]] = []
-
-    if isinstance(sections, list):
-        for sec in sections:
-            if isinstance(sec, dict) and isinstance(sec.get("coupons"), list):
-                all_coupons.extend(c for c in sec["coupons"] if isinstance(c, dict))
-    elif isinstance(body.get("coupons"), list):
-        all_coupons.extend(c for c in body["coupons"] if isinstance(c, dict))
-
-    if requested_code:
-        req = requested_code.strip().upper()
-        for c in all_coupons:
-            code = str(c.get("id") or c.get("couponCode") or "").upper()
-            if code == req:
-                return c
-
-    # Pick the first COD-applicable coupon Swiggy returns
-    for c in all_coupons:
-        if c.get("applicable") is True:
-            return c
-    return None
-
-
-async def _apply_best_coupon(
-    session: Dict[str, Any],
-    mcp: SwiggyFoodMCP,
-    requested_code: str = "",
-) -> Tuple[Optional[str], Dict[str, Any]]:
-    """Fetch available coupons, apply the best/requested one, and refresh cart."""
-    address_id = await _ensure_address(session, mcp)
-    rest = session.get("selected_restaurant")
-    if not rest or not session.get("cart_items"):
-        return None, session.get("pending_order") or {}
-
-    code_to_apply = requested_code.strip().upper()
-    if not code_to_apply:
-        coupon_data = await mcp.fetch_food_coupons(
-            address_id=address_id,
-            restaurant_id=rest["id"],
-        )
-        chosen = _pick_applicable_coupon(coupon_data)
-        if not chosen:
-            return None, session.get("pending_order") or {}
-        code_to_apply = str(chosen.get("id") or chosen.get("couponCode") or "").strip()
-
-    if not code_to_apply:
-        return None, session.get("pending_order") or {}
-
-    await mcp.apply_food_coupon(address_id=address_id, coupon_code=code_to_apply)
-
-    live_cart = await mcp.get_food_cart(
-        address_id=address_id,
-        restaurant_name=rest["name"],
-    )
-    pending = _build_pending_order(session, live_cart)
-    if pending:
-        pending["applied_coupon"] = code_to_apply
-    session["pending_order"] = pending
-    return code_to_apply, pending or {}

@@ -46,15 +46,58 @@ interface PendingOrder {
   items: CartItem[];
   total_amount: number;
   payment_method: string;
+  applied_coupon?: string;
 }
 
-const SUGGESTIONS: string[] = [
-  "What about top rated restaurants",
-  "What about famous near you",
-  "How about faster delivering one",
+interface TopOption {
+  id: string;
+  type: "restaurant" | "item";
+  title: string;
+  subtitle: string;
+  badge: string;
+  is_veg?: boolean;
+  price?: number;
+}
+
+const QUICK_STARTERS: string[] = [
+  "Top rated restaurants",
+  "Famous near me",
+  "Fastest delivering restaurants",
 ];
 
 const BAR_BASE_HEIGHTS: number[] = [10, 18, 24, 15, 22, 11];
+
+/**
+ * Sends multipart/form-data via React Native's native XMLHttpRequest uploader,
+ * avoiding Expo's expo/fetch "Unsupported FormDataPart implementation" error.
+ */
+function postMultipartJson(
+  url: string,
+  formData: FormData
+): Promise<{ ok: boolean; status: number; data: Record<string, any> }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.timeout = 30000;
+    xhr.onload = (): void => {
+      let data: Record<string, any> = {};
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = { detail: xhr.responseText || "Invalid server response." };
+      }
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status,
+        data,
+      });
+    };
+    xhr.onerror = (): void =>
+      reject(new Error("Could not reach your PC backend over Tailscale."));
+    xhr.ontimeout = (): void => reject(new Error("Voice upload timed out."));
+    xhr.send(formData);
+  });
+}
 
 export default function HomeScreen({
   userId,
@@ -69,9 +112,11 @@ export default function HomeScreen({
   const [confirmingOrder, setConfirmingOrder] = useState<boolean>(false);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [assistantNote, setAssistantNote] = useState<string>(
-    "Tap the mic above or pick a quick suggestion."
+    "Tap the mic or type a dish/hotel to see top choices."
   );
   const [pendingOrder, setPendingOrder] = useState<PendingOrder | null>(null);
+  const [topOptions, setTopOptions] = useState<TopOption[]>([]);
+  const [optionsTitle, setOptionsTitle] = useState<string>("");
 
   // Entrance animations
   const screenOpacity = useRef<Animated.Value>(new Animated.Value(0)).current;
@@ -102,7 +147,6 @@ export default function HomeScreen({
     BAR_BASE_HEIGHTS.map((): Animated.Value => new Animated.Value(1))
   ).current;
 
-  // Mount entrance + continuous glass shimmer & ambient aurora drift
   useEffect((): (() => void) => {
     Animated.parallel([
       Animated.timing(screenOpacity, {
@@ -217,7 +261,6 @@ export default function HomeScreen({
     screenTranslateY,
   ]);
 
-  // Animate waveform bars + halo (gentle idle pulse vs energetic recording bounce)
   useEffect((): (() => void) => {
     const fast = recorderState.isRecording;
 
@@ -307,6 +350,27 @@ export default function HomeScreen({
     }
   };
 
+  const applyBackendResponse = (data: Record<string, any>): void => {
+    const replyText: string =
+      data.reply || "Here are the top choices on Swiggy.";
+    setAssistantNote(replyText);
+
+    if (data.pending_order !== undefined) {
+      setPendingOrder(data.pending_order);
+    }
+
+    if (Array.isArray(data.options)) {
+      setTopOptions(data.options as TopOption[]);
+      setOptionsTitle(typeof data.options_title === "string" ? data.options_title : "");
+    }
+
+    speakReply(replyText);
+
+    if (data.redirect_to === "tracking" && data.active_order) {
+      onOrderPlaced(data.active_order as ActiveOrder);
+    }
+  };
+
   const startRecording = async (): Promise<void> => {
     try {
       Speech.stop();
@@ -354,34 +418,21 @@ export default function HomeScreen({
       formData.append("audio", {
         uri,
         name: "voice_turn.m4a",
-        type: "audio/m4a",
+        type: "audio/mp4",
       } as unknown as Blob);
 
-      const res = await fetch(`${API_BASE_URL}/voice-turn`, {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await postMultipartJson(
+        `${API_BASE_URL}/voice-turn`,
+        formData
+      );
+      if (!ok) {
         throw new Error(data.detail || "Backend could not process audio.");
       }
 
       if (data.transcript) {
-        setTypedQuery(data.transcript);
+        setTypedQuery(String(data.transcript));
       }
-
-      const replyText: string =
-        data.reply || "Updated your search. Let me know what to add.";
-      setAssistantNote(replyText);
-      if (data.pending_order !== undefined) {
-        setPendingOrder(data.pending_order);
-      }
-      speakReply(replyText);
-
-      if (data.redirect_to === "tracking" && data.active_order) {
-        onOrderPlaced(data.active_order as ActiveOrder);
-      }
+      applyBackendResponse(data);
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -393,7 +444,10 @@ export default function HomeScreen({
     }
   };
 
-  const sendTextPrompt = async (prompt: string): Promise<void> => {
+  const sendTextPrompt = async (
+    prompt: string,
+    clearInput: boolean = true
+  ): Promise<void> => {
     const clean = prompt.trim();
     if (!clean || processing) return;
 
@@ -413,18 +467,10 @@ export default function HomeScreen({
         throw new Error(data.detail || "Could not process your request.");
       }
 
-      const replyText: string =
-        data.reply || "Here is what I found on Swiggy.";
-      setAssistantNote(replyText);
-      if (data.pending_order !== undefined) {
-        setPendingOrder(data.pending_order);
+      if (clearInput) {
+        setTypedQuery("");
       }
-      setTypedQuery("");
-      speakReply(replyText);
-
-      if (data.redirect_to === "tracking" && data.active_order) {
-        onOrderPlaced(data.active_order as ActiveOrder);
-      }
+      applyBackendResponse(data);
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -446,19 +492,33 @@ export default function HomeScreen({
   };
 
   const handleSendTyped = (): void => {
-    void sendTextPrompt(typedQuery);
+    void sendTextPrompt(typedQuery, true);
   };
 
-  const handleSuggestionPress = (suggestion: string): void => {
-    setTypedQuery(suggestion);
-    void sendTextPrompt(suggestion);
+  const handleStarterPress = (starter: string): void => {
+    setTypedQuery(starter);
+    void sendTextPrompt(starter, false);
+  };
+
+  const handleOptionPress = (option: TopOption): void => {
+    if (processing) return;
+    const cmd =
+      option.type === "restaurant"
+        ? `__SELECT_RESTAURANT__:${option.id}`
+        : `__SELECT_ITEM__:${option.id}`;
+    void sendTextPrompt(cmd, true);
+  };
+
+  const handleClearOptions = (): void => {
+    setTopOptions([]);
+    setOptionsTitle("");
   };
 
   const handleConfirmOrder = async (): Promise<void> => {
     if (!pendingOrder || pendingOrder.items.length === 0) {
       Alert.alert(
         "Cart is Empty",
-        "Speak or type what you want to eat first, then tap Confirm to place your COD order."
+        "Pick a restaurant and tap a dish first, then tap Confirm to place your COD order."
       );
       return;
     }
@@ -479,6 +539,8 @@ export default function HomeScreen({
       const confirmationText: string =
         data.reply || "Your Cash on Delivery order has been placed on Swiggy!";
       setPendingOrder(null);
+      setTopOptions([]);
+      setOptionsTitle("");
       setAssistantNote(confirmationText);
       speakReply(confirmationText);
 
@@ -502,14 +564,16 @@ export default function HomeScreen({
       "Choose an action for this Swiggy session:",
       [
         {
-          text: "Reset Chat",
+          text: "Reset Session",
           onPress: (): void => {
             Speech.stop();
             setIsSpeaking(false);
             setPendingOrder(null);
+            setTopOptions([]);
+            setOptionsTitle("");
             setTypedQuery("");
             setAssistantNote(
-              "Fresh start! Tap the mic and tell me what to order."
+              "Fresh start! Tap the mic or type a dish/hotel to see top choices."
             );
             void fetch(`${API_BASE_URL}/reset-session`, {
               method: "POST",
@@ -621,7 +685,6 @@ export default function HomeScreen({
             <View style={styles.headerArea}>
               <View style={styles.avatarSpacer} />
 
-              {/* Center Cyan Waveform + Search Emblem (Voice Trigger) */}
               <Animated.View style={{ transform: [{ scale: micScale }] }}>
                 <Pressable
                   style={styles.voiceTriggerWrap}
@@ -682,7 +745,6 @@ export default function HomeScreen({
                 </Pressable>
               </Animated.View>
 
-              {/* Top-Right Profile Avatar */}
               <Pressable style={styles.avatarBtn} onPress={handleAvatarPress}>
                 <LinearGradient
                   colors={["#F472B6", "#9333EA"] as const}
@@ -695,7 +757,6 @@ export default function HomeScreen({
               </Pressable>
             </View>
 
-            {/* "Tap Here to Speak" Label */}
             <Pressable onPress={handleVoiceTap} style={styles.speakLabelRow}>
               <Text style={styles.speakLabel}>{getSpeakLabel()}</Text>
             </Pressable>
@@ -703,7 +764,6 @@ export default function HomeScreen({
             {/* Frosted Glass Input Box */}
             <View style={styles.glassCardOuter}>
               <BlurView intensity={65} tint="light" style={styles.inputGlass}>
-                {/* Diagonal Liquid Glass Shimmer */}
                 <Animated.View
                   pointerEvents="none"
                   style={[
@@ -734,7 +794,7 @@ export default function HomeScreen({
                   style={styles.textInput}
                   value={typedQuery}
                   onChangeText={setTypedQuery}
-                  placeholder="Start typing or press the mic above"
+                  placeholder="Type a dish or hotel name, or tap the mic"
                   placeholderTextColor="#94A3B8"
                   multiline
                   returnKeyType="send"
@@ -758,7 +818,7 @@ export default function HomeScreen({
               </BlurView>
             </View>
 
-            {/* Frosted Glass Suggestions & Assistant Reply Card */}
+            {/* Top Choices Picker (Restaurants / Dishes) OR Quick Starters */}
             <View style={styles.suggestionsOuter}>
               <BlurView
                 intensity={55}
@@ -767,30 +827,112 @@ export default function HomeScreen({
               >
                 <View style={styles.topDivider} />
 
-                {SUGGESTIONS.map(
-                  (item: string, idx: number): React.JSX.Element => (
-                    <Pressable
-                      key={`sug_${idx}`}
-                      style={({ pressed }: { pressed: boolean }) => [
-                        styles.suggestionRow,
-                        pressed ? styles.suggestionRowPressed : null,
-                      ]}
-                      onPress={(): void => handleSuggestionPress(item)}
-                      disabled={processing}
-                    >
-                      <Ionicons
-                        name="star-outline"
-                        size={20}
-                        color="#1E293B"
-                        style={styles.starIcon}
-                      />
-                      <Text style={styles.suggestionText}>{item}</Text>
-                      <Ionicons
-                        name="arrow-up-outline"
-                        size={18}
-                        color="#475569"
-                      />
-                    </Pressable>
+                {topOptions.length > 0 ? (
+                  <>
+                    <View style={styles.optionsHeaderRow}>
+                      <Text style={styles.optionsHeaderTitle} numberOfLines={1}>
+                        {optionsTitle || "Top Choices"}
+                      </Text>
+                      <Pressable
+                        onPress={handleClearOptions}
+                        style={styles.clearChipsBtn}
+                      >
+                        <Text style={styles.clearChipsText}>Clear</Text>
+                      </Pressable>
+                    </View>
+
+                    {topOptions.map(
+                      (opt: TopOption, idx: number): React.JSX.Element => (
+                        <Pressable
+                          key={`${opt.type}_${opt.id}_${idx}`}
+                          style={({ pressed }: { pressed: boolean }) => [
+                            styles.optionCard,
+                            pressed ? styles.optionCardPressed : null,
+                          ]}
+                          onPress={(): void => handleOptionPress(opt)}
+                          disabled={processing}
+                        >
+                          <View style={styles.optionIndexPill}>
+                            <Text style={styles.optionIndexText}>
+                              {idx + 1}
+                            </Text>
+                          </View>
+
+                          <View style={styles.optionTextWrap}>
+                            <Text style={styles.optionTitle} numberOfLines={1}>
+                              {opt.title}
+                            </Text>
+                            <View style={styles.optionSubRow}>
+                              {opt.type === "item" ? (
+                                <View
+                                  style={[
+                                    styles.vegDot,
+                                    opt.is_veg
+                                      ? styles.vegDotGreen
+                                      : styles.vegDotRed,
+                                  ]}
+                                />
+                              ) : null}
+                              <Text
+                                style={styles.optionSubtitle}
+                                numberOfLines={1}
+                              >
+                                {opt.subtitle}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <View
+                            style={[
+                              styles.optionBadge,
+                              opt.type === "item"
+                                ? styles.optionBadgeItem
+                                : styles.optionBadgeRest,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.optionBadgeText,
+                                opt.type === "item"
+                                  ? styles.optionBadgeTextItem
+                                  : styles.optionBadgeTextRest,
+                              ]}
+                            >
+                              {opt.type === "item"
+                                ? `+ ${opt.badge}`
+                                : opt.badge}
+                            </Text>
+                          </View>
+                        </Pressable>
+                      )
+                    )}
+                  </>
+                ) : (
+                  QUICK_STARTERS.map(
+                    (item: string, idx: number): React.JSX.Element => (
+                      <Pressable
+                        key={`sug_${idx}`}
+                        style={({ pressed }: { pressed: boolean }) => [
+                          styles.suggestionRow,
+                          pressed ? styles.suggestionRowPressed : null,
+                        ]}
+                        onPress={(): void => handleStarterPress(item)}
+                        disabled={processing}
+                      >
+                        <Ionicons
+                          name="star-outline"
+                          size={20}
+                          color="#1E293B"
+                          style={styles.starIcon}
+                        />
+                        <Text style={styles.suggestionText}>{item}</Text>
+                        <Ionicons
+                          name="arrow-up-outline"
+                          size={18}
+                          color="#475569"
+                        />
+                      </Pressable>
+                    )
                   )
                 )}
 
@@ -821,6 +963,15 @@ export default function HomeScreen({
                   <Text style={styles.orderRestaurant}>
                     {pendingOrder.restaurant_name}
                   </Text>
+                ) : null}
+
+                {pendingOrder?.applied_coupon ? (
+                  <View style={styles.couponPill}>
+                    <Ionicons name="pricetag" size={12} color="#15803D" />
+                    <Text style={styles.couponPillText}>
+                      {pendingOrder.applied_coupon} applied
+                    </Text>
+                  </View>
                 ) : null}
 
                 <View style={styles.amountRow}>
@@ -883,7 +1034,6 @@ export default function HomeScreen({
                   end={{ x: 1, y: 1 }}
                   style={styles.confirmGradient}
                 >
-                  {/* Animated Glass Highlight Sweep */}
                   <Animated.View
                     pointerEvents="none"
                     style={[
@@ -1147,7 +1297,7 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 6 },
   },
   suggestionsGlass: {
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingBottom: 14,
     paddingTop: 10,
   },
@@ -1155,6 +1305,111 @@ const styles = StyleSheet.create({
     height: 1,
     backgroundColor: "rgba(226, 232, 240, 0.8)",
     marginBottom: 8,
+  },
+  optionsHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 4,
+    marginBottom: 8,
+  },
+  optionsHeaderTitle: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: "800",
+    color: "#6B21A8",
+    marginRight: 8,
+  },
+  clearChipsBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
+    backgroundColor: "rgba(241, 245, 249, 0.9)",
+  },
+  clearChipsText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#64748B",
+  },
+  optionCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    marginBottom: 8,
+    borderRadius: 14,
+    backgroundColor: "rgba(255, 255, 255, 0.88)",
+    borderWidth: 1,
+    borderColor: "rgba(226, 232, 240, 0.9)",
+    gap: 10,
+  },
+  optionCardPressed: {
+    backgroundColor: "rgba(243, 232, 255, 0.9)",
+    borderColor: "#D946EF",
+  },
+  optionIndexPill: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: "rgba(243, 232, 255, 0.95)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  optionIndexText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: "#7E22CE",
+  },
+  optionTextWrap: {
+    flex: 1,
+  },
+  optionTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#0F172A",
+  },
+  optionSubRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 2,
+    gap: 6,
+  },
+  vegDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  vegDotGreen: {
+    backgroundColor: "#16A34A",
+  },
+  vegDotRed: {
+    backgroundColor: "#DC2626",
+  },
+  optionSubtitle: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: "#64748B",
+  },
+  optionBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
+  optionBadgeRest: {
+    backgroundColor: "rgba(254, 243, 199, 0.95)",
+  },
+  optionBadgeItem: {
+    backgroundColor: "rgba(243, 232, 255, 0.95)",
+  },
+  optionBadgeText: {
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  optionBadgeTextRest: {
+    color: "#B45309",
+  },
+  optionBadgeTextItem: {
+    color: "#7E22CE",
   },
   suggestionRow: {
     flexDirection: "row",
@@ -1183,7 +1438,7 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     marginTop: 6,
     paddingTop: 8,
-    paddingLeft: 32,
+    paddingLeft: 8,
     borderTopWidth: 1,
     borderTopColor: "rgba(226, 232, 240, 0.65)",
     gap: 8,
@@ -1231,6 +1486,21 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     color: "#7E22CE",
     marginTop: 4,
+  },
+  couponPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginTop: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 10,
+    backgroundColor: "rgba(220, 252, 231, 0.9)",
+  },
+  couponPillText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#15803D",
   },
   amountRow: {
     flexDirection: "row",
